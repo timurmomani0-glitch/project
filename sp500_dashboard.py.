@@ -1,0 +1,368 @@
+"""
+S&P 500 Interactive Dashboard (GitHub-ready)
+
+- Downloads S&P 500 constituents from Wikipedia
+- Fetches historical prices with yfinance
+- Computes returns, cumulative returns, and rolling volatility
+- Builds an interactive dashboard with Plotly + ipywidgets
+
+How to use (in Jupyter or GitHub Codespaces):
+
+1. pip install -r requirements.txt  (requirements: pandas, numpy, yfinance, plotly, ipywidgets)
+2. In a notebook cell:
+       from sp500_dashboard import show_dashboard
+       show_dashboard()
+"""
+
+# =========================
+# 0. Imports and config
+# =========================
+
+import pandas as pd
+import numpy as np
+import yfinance as yf
+import plotly.express as px
+import plotly.graph_objects as go
+
+from functools import lru_cache
+
+from ipywidgets import (
+    Dropdown,
+    SelectMultiple,
+    SelectionSlider,
+    RadioButtons,
+    HBox,
+    VBox,
+    Output
+)
+
+pd.options.display.float_format = "{:,.4f}".format
+
+
+# =========================
+# 1. Load S&P 500 metadata
+# =========================
+
+def load_sp500_constituents():
+    """
+    Loads current S&P 500 constituents and sectors from Wikipedia.
+    """
+    url = "https://en.wikipedia.org/wiki/List_of_S%26P_500_companies"
+    tables = pd.read_html(url)
+    df = tables[0]
+    df = df[["Symbol", "Security", "GICS Sector", "GICS Sub-Industry"]]
+    df.rename(columns={
+        "Symbol": "Ticker",
+        "Security": "Name",
+        "GICS Sector": "Sector",
+        "GICS Sub-Industry": "Industry"
+    }, inplace=True)
+    # Yahoo uses '-' instead of '.' for some tickers
+    df["Ticker"] = df["Ticker"].str.replace(".", "-", regex=False)
+    return df
+
+
+sp500_meta = load_sp500_constituents()
+
+
+# =========================
+# 2. Download price data
+# =========================
+
+@lru_cache(maxsize=2)
+def download_price_data(start="2016-01-01", end=None, interval="1d"):
+    """
+    Downloads adjusted close prices for all S&P 500 tickers using yfinance.
+    Returns a DataFrame with Date index and tickers as columns.
+    """
+    tickers = sp500_meta["Ticker"].unique().tolist()
+
+    data = yf.download(
+        tickers,
+        start=start,
+        end=end,
+        interval=interval,
+        auto_adjust=True,
+        progress=True,
+        group_by="ticker"
+    )
+
+    # yfinance returns a multi-index if multiple tickers
+    if isinstance(data.columns, pd.MultiIndex):
+        adj_close = pd.concat(
+            {t: data[t]["Adj Close"] for t in tickers if t in data},
+            axis=1
+        )
+    else:
+        # Single ticker case (unlikely here)
+        adj_close = data["Adj Close"].to_frame()
+
+    adj_close.index = pd.to_datetime(adj_close.index)
+    adj_close = adj_close.sort_index()
+    return adj_close
+
+
+prices = download_price_data()
+
+
+# =========================
+# 3. Compute features
+# =========================
+
+def compute_features(price_df):
+    """
+    Given a wide price DataFrame (Date index, tickers as columns),
+    compute daily returns, cumulative returns, and rolling volatility.
+    """
+    rets = price_df.pct_change().dropna(how="all")
+    cumrets = (1 + rets).cumprod() - 1
+    # 30-day rolling volatility (annualized with sqrt(252))
+    rolling_vol = rets.rolling(window=30).std() * np.sqrt(252)
+
+    return rets, cumrets, rolling_vol
+
+
+returns, cum_returns, rolling_vol = compute_features(prices)
+
+
+# =========================
+# 4. Build tidy long frame
+# =========================
+
+def build_long_frame(price_df, rets_df, cumrets_df, vol_df, meta_df):
+    """
+    Combines wide matrices and metadata into a long 'tidy' DataFrame.
+    """
+    df_price = price_df.stack().reset_index()
+    df_price.columns = ["Date", "Ticker", "Price"]
+
+    df_ret = rets_df.stack().reset_index()
+    df_ret.columns = ["Date", "Ticker", "Return"]
+
+    df_cum = cumrets_df.stack().reset_index()
+    df_cum.columns = ["Date", "Ticker", "CumReturn"]
+
+    df_vol = vol_df.stack().reset_index()
+    df_vol.columns = ["Date", "Ticker", "RollingVol"]
+
+    df = (
+        df_price
+        .merge(df_ret, on=["Date", "Ticker"], how="left")
+        .merge(df_cum, on=["Date", "Ticker"], how="left")
+        .merge(df_vol, on=["Date", "Ticker"], how="left")
+        .merge(meta_df, on="Ticker", how="left")
+    )
+
+    df = df.dropna(subset=["Price"])
+    return df
+
+
+long_df = build_long_frame(prices, returns, cum_returns, rolling_vol, sp500_meta)
+
+
+# =========================
+# 5. Plotting functions
+# =========================
+
+def plot_sector_performance(df, start_date, end_date, metric="CumReturn"):
+    mask = (df["Date"] >= start_date) & (df["Date"] <= end_date)
+    sub = df.loc[mask]
+
+    # Sector-level aggregate: mean of final metric in the window
+    latest = (
+        sub.sort_values("Date")
+           .groupby(["Sector", "Ticker"])
+           .tail(1)
+    )
+    agg = latest.groupby("Sector")[metric].mean().reset_index()
+
+    fig = px.bar(
+        agg,
+        x="Sector",
+        y=metric,
+        title=f"Average {metric} by Sector",
+        labels={metric: metric, "Sector": "Sector"},
+    )
+    fig.update_layout(xaxis_tickangle=45)
+    return fig
+
+
+def plot_ticker_timeseries(df, tickers, start_date, end_date, metric="CumReturn"):
+    if not tickers:
+        return go.Figure()
+
+    mask = (
+        (df["Date"] >= start_date)
+        & (df["Date"] <= end_date)
+        & (df["Ticker"].isin(tickers))
+    )
+    sub = df.loc[mask]
+
+    fig = px.line(
+        sub,
+        x="Date",
+        y=metric,
+        color="Ticker",
+        hover_name="Ticker",
+        title=f"{metric} over Time for Selected Tickers",
+    )
+    return fig
+
+
+def plot_risk_return_scatter(df, start_date, end_date):
+    mask = (df["Date"] >= start_date) & (df["Date"] <= end_date)
+    sub = df.loc[mask]
+
+    latest = (
+        sub.sort_values("Date")
+           .groupby("Ticker")
+           .tail(1)
+    )
+
+    fig = px.scatter(
+        latest,
+        x="RollingVol",
+        y="CumReturn",
+        color="Sector",
+        hover_name="Ticker",
+        title="Risk–Return (Rolling Volatility vs Cumulative Return)",
+        labels={"RollingVol": "Annualized Vol (30‑day)", "CumReturn": "Cumulative Return"},
+    )
+    return fig
+
+
+def plot_return_distribution(df, ticker, start_date, end_date):
+    mask = (
+        (df["Date"] >= start_date)
+        & (df["Date"] <= end_date)
+        & (df["Ticker"] == ticker)
+    )
+    sub = df.loc[mask].dropna(subset=["Return"])
+    if sub.empty:
+        return go.Figure()
+
+    fig = px.histogram(
+        sub,
+        x="Return",
+        nbins=50,
+        title=f"Return Distribution for {ticker}",
+    )
+    return fig
+
+
+# =========================
+# 6. Widgets + dashboard
+# =========================
+
+# Date slider uses integer indices mapped to actual dates
+dates_sorted = sorted(long_df["Date"].unique())
+date_indices = list(range(len(dates_sorted)))
+
+date_slider = SelectionSlider(
+    options=[(str(d.date()), i) for i, d in enumerate(dates_sorted)],
+    value=date_indices[-1],
+    description="End Date:",
+    continuous_update=False,
+)
+
+WINDOW_DAYS = 252  # approx 1 trading year
+
+sector_options = ["All sectors"] + sorted(sp500_meta["Sector"].unique())
+sector_dropdown = Dropdown(
+    options=sector_options,
+    value="All sectors",
+    description="Sector:",
+)
+
+ticker_select = SelectMultiple(
+    options=[],
+    value=[],
+    description="Tickers:",
+)
+
+metric_radio = RadioButtons(
+    options=[("Price", "Price"), ("Cumulative Return", "CumReturn")],
+    value="CumReturn",
+    description="Metric:",
+)
+
+out_sector = Output()
+out_timeseries = Output()
+out_riskreturn = Output()
+out_dist = Output()
+
+
+def update_ticker_options(*args):
+    sector = sector_dropdown.value
+    if sector == "All sectors":
+        subset = sp500_meta
+    else:
+        subset = sp500_meta[sp500_meta["Sector"] == sector]
+
+    opts = sorted(subset["Ticker"].unique().tolist())
+    ticker_select.options = opts
+    ticker_select.value = tuple(opts[:3])
+
+
+sector_dropdown.observe(update_ticker_options, names="value")
+update_ticker_options()
+
+
+def compute_date_range():
+    end_idx = date_slider.value
+    end_date = dates_sorted[end_idx]
+    start_idx = max(0, end_idx - WINDOW_DAYS)
+    start_date = dates_sorted[start_idx]
+    return start_date, end_date
+
+
+def update_dashboard(*args):
+    start_date, end_date = compute_date_range()
+    metric = metric_radio.value
+    sector = sector_dropdown.value
+    tickers = list(ticker_select.value)
+
+    df = long_df.copy()
+
+    if sector != "All sectors":
+        df = df[df["Sector"] == sector]
+
+    with out_sector:
+        out_sector.clear_output(wait=True)
+        fig1 = plot_sector_performance(df, start_date, end_date, metric="CumReturn")
+        fig1.show()
+
+    with out_timeseries:
+        out_timeseries.clear_output(wait=True)
+        fig2 = plot_ticker_timeseries(df, tickers, start_date, end_date, metric=metric)
+        fig2.show()
+
+    with out_riskreturn:
+        out_riskreturn.clear_output(wait=True)
+        fig3 = plot_risk_return_scatter(long_df, start_date, end_date)
+        fig3.show()
+
+    with out_dist:
+        out_dist.clear_output(wait=True)
+        if tickers:
+            fig4 = plot_return_distribution(df, tickers[0], start_date, end_date)
+            fig4.show()
+
+
+for w in [date_slider, sector_dropdown, ticker_select, metric_radio]:
+    w.observe(update_dashboard, names="value")
+
+update_dashboard()
+
+
+def show_dashboard():
+    """
+    Call this function in a Jupyter cell to display the full dashboard layout:
+
+        from sp500_dashboard import show_dashboard
+        show_dashboard()
+    """
+    controls_left = VBox([date_slider, sector_dropdown, ticker_select, metric_radio])
+    plots_top = HBox([out_sector, out_riskreturn])
+    plots_bottom = HBox([out_timeseries, out_dist])
+    return HBox([controls_left, VBox([plots_top, plots_bottom])])
